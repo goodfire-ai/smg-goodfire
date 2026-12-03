@@ -112,10 +112,13 @@ smg-policy-controller = { workspace = true, features = ["in-process", "operator"
 smg-grpc-client.workspace = true
 engine-zmq-client.workspace = true
 engine-zmq-adapter.workspace = true
+# The model monitoring protocol client and its rules-file parser (`--monitor-rules`).
+goodfire-monitor = { git = "https://github.com/goodfire-ai/goodfire-monitor.git", rev = "39ee0af77cfcfe03c55c1c27c19ac5dfdf1a3b9e" }
 
 # External dependencies (not in workspace)
 bincode = "1.3"
 clap = { version = "4", features = ["derive", "env"] }
+hf-hub = { version = "0.5.0", default-features = false, features = ["tokio", "rustls-tls"] }
 axum-server = { version = "0.9.0", default-features = false, features = ["tls-rustls-no-provider"] }
 ndarray = "0.17"
 memmap2 = "0.9"

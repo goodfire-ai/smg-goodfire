@@ -33,6 +33,7 @@ pub mod gateway;
 pub mod grpc;
 pub mod http;
 pub(crate) mod message_threads;
+pub mod monitor;
 pub(crate) mod provider_support;
 
 pub use common::body_policy::BodyPolicy;

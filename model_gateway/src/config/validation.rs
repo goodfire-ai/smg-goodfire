@@ -510,6 +510,7 @@ impl ConfigValidator {
         Self::validate_memory_history(config)?;
         Self::validate_model_aliases(config)?;
         Self::validate_rl(config)?;
+        Self::validate_monitor(config)?;
         Self::validate_prefill_admission(config)?;
         Self::validate_priority_scheduler(config)?;
         if let Some(discovery) = &config.discovery {
@@ -1648,6 +1649,20 @@ impl ConfigValidator {
                 reason,
             )
         })
+    }
+
+    /// Monitoring reads `monitoring` off the upstream SSE body, which only the HTTP routers
+    /// pass through; the gRPC and ZMQ routers rebuild chunks and drop it.
+    fn validate_monitor(config: &RouterConfig) -> ConfigResult<()> {
+        if config.monitor_rules_path.is_some() && config.connection_mode != ConnectionMode::Http {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: format!(
+                    "monitor_rules_path requires HTTP connection_mode, got {:?}",
+                    config.connection_mode
+                ),
+            });
+        }
+        Ok(())
     }
 
     fn validate_discovery(discovery: &DiscoveryConfig, mode: &RoutingMode) -> ConfigResult<()> {
@@ -5565,6 +5580,30 @@ mod tests {
         }
         config.worker_overload_token_usage = Some(1.0);
         assert!(ConfigValidator::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn monitoring_needs_http_workers() {
+        let config = |url: &str, connection_mode| {
+            let mut config = RouterConfig::new(
+                RoutingMode::Regular {
+                    worker_urls: vec![url.to_string()],
+                },
+                PolicyConfig::Random,
+            );
+            config.connection_mode = connection_mode;
+            config.model_path = Some("meta-llama/Llama-3-8B".to_string());
+            config.monitor_rules_path = Some("/etc/smg/rules.toml".to_string());
+            config
+        };
+        let refused = |config: &RouterConfig, field: &str| {
+            matches!(ConfigValidator::validate(config),
+                Err(ConfigError::IncompatibleConfig { reason }) if reason.contains(field))
+        };
+        let http = config("http://worker:8000", ConnectionMode::Http);
+        assert!(ConfigValidator::validate(&http).is_ok());
+        let grpc = config("grpc://worker:50051", ConnectionMode::Grpc);
+        assert!(refused(&grpc, "monitor_rules_path"));
     }
 
     #[test]

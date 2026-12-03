@@ -173,6 +173,8 @@ struct CliArgs {
     model: ModelArgs,
     #[command(flatten)]
     integrations: IntegrationArgs,
+    #[command(flatten)]
+    monitor: MonitorArgs,
 }
 
 /// The routing flags a policy document replaces. `--policy-spec` conflicts
@@ -2035,6 +2037,16 @@ struct IntegrationArgs {
     runtime_worker_threads: Option<usize>,
 }
 
+#[derive(clap::Args, Debug)]
+#[group(skip)]
+struct MonitorArgs {
+    // ==================== Monitoring ====================
+    /// Path to a monitor rules TOML file. Enables model-monitoring-protocol
+    /// gating of chat completions (HTTP backends only)
+    #[arg(long, help_heading = "Monitoring")]
+    monitor_rules: Option<String>,
+}
+
 /// The text a version flag prints, read before anything else is parsed so a
 /// command line with an error elsewhere still answers `--version`.
 fn version_flag(args: &[String]) -> Option<String> {
@@ -2211,6 +2223,18 @@ mod tests {
             .chain(args.iter().map(|s| (*s).to_string()))
             .collect();
         Cli::parse_from(argv).router_args
+    }
+
+    #[test]
+    fn monitor_flags_flow_into_router_config() {
+        let rules = ["--monitor-rules", "/etc/smg/rules.toml"];
+        let monitored = cli_args_from(&rules)
+            .to_router_config(vec![], vec![])
+            .unwrap();
+        assert_eq!(
+            monitored.monitor_rules_path.as_deref(),
+            Some("/etc/smg/rules.toml")
+        );
     }
 
     #[test]

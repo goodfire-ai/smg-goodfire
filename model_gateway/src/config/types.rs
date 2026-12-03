@@ -681,6 +681,10 @@ pub struct RouterConfig {
     /// controller.
     #[serde(skip)]
     pub policy_spec: Option<PolicySpec>,
+    /// Path to a monitor rules TOML file. When set, chat completions are
+    /// monitored per the model monitoring protocol and gated by these rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_rules_path: Option<String>,
 }
 
 /// Capacity threshold for one PD role.
@@ -2103,6 +2107,7 @@ impl Default for RouterConfig {
             policy_controller: false,
             policy_spec_path: None,
             policy_spec: None,
+            monitor_rules_path: None,
             server_cert: None,
             server_key: None,
             server_key_path: None,

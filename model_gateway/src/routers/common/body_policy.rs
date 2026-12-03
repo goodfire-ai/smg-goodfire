@@ -35,6 +35,8 @@ pub(crate) const REASON_MODEL_SELECTION: &str = "model_selection";
 pub(crate) const REASON_RETRYABLE: &str = "retryable";
 pub(crate) const REASON_RETRY_FORFEITED: &str = "retry_forfeited";
 pub(crate) const REASON_PURE_FORWARD: &str = "pure_forward";
+/// A monitor wrapper rewrites chat bodies and must see every chunk.
+pub(crate) const REASON_MONITORED: &str = "monitored";
 
 /// Per-request inputs, gathered by the caller before the body arrives.
 pub(crate) struct BodyPathInputs {

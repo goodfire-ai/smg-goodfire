@@ -1352,6 +1352,7 @@ impl CliArgs {
             .maybe_mcp_config_path(self.model.mcp_config_path.as_ref())
             .policy_controller(self.routing.policy_controller == "on")
             .maybe_policy_spec_path(self.routing.policy_spec.as_ref())
+            .maybe_monitor_rules_path(self.monitor.monitor_rules.as_ref())
             .retries(!self.serving.disable_retries)
             .upstream_http2(self.routing.upstream_http2)
             .circuit_breaker(!self.serving.disable_circuit_breaker)

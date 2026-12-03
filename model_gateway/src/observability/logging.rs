@@ -52,6 +52,8 @@ use crate::{config::TraceConfig, observability::metrics::Metrics};
 ///
 /// Update this list when adding a new workspace crate.
 const WORKSPACE_CRATES: &[&str] = &[
+    // the model monitoring protocol client logs `log` rule events under its own target.
+    "goodfire_monitor",
     "data_connector",
     "kv_index",
     "llm_multimodal",

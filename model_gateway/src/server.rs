@@ -107,7 +107,7 @@ use crate::{
         gateway::Gateway,
         grpc::{common::responses::spawn_unstored_sweeper, regular::symphony::telemetry},
         http::router::StreamBodyState,
-        RouterTrait,
+        monitor, RouterTrait,
     },
     secrets::{reload_logged, start_auto_reload, BadFile, KeySets, SecretFiles, SecretReloader},
     server::{
@@ -2585,6 +2585,8 @@ pub async fn startup_with(
     );
 
     let gateway = Gateway::from_config(&config, &app_context).await?;
+    // With --monitor-rules, chat completions are monitored.
+    let router = monitor::wrap(gateway.clone(), &config.router_config)?;
 
     // WorkerManager owns the background health check loop. Its handle must
     // outlive the server to keep the task alive — bind it here so its Drop
@@ -2706,7 +2708,7 @@ pub async fn startup_with(
     };
 
     let app_state = Arc::new(AppState {
-        router: gateway.clone(),
+        router,
         context: app_context.clone(),
         admission_queue,
         gateway: Some(gateway),

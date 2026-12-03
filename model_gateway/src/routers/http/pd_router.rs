@@ -12,7 +12,7 @@ use axum::{
     body::Body,
     extract::Request,
     http::{
-        header::{CONTENT_TYPE, RETRY_AFTER},
+        header::{CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER},
         HeaderMap, HeaderValue, StatusCode,
     },
     response::{IntoResponse, Response},
@@ -45,6 +45,11 @@ use smg_worker::{
 use tracing::{debug, error, warn};
 
 use super::{
+    pd_probe::{
+        ends_with_frame_delimiter, extract_prefill_probe_scores, merge_probe_scores_non_streaming,
+        merge_probe_scores_streaming_chunk, request_has_monitoring, request_returns_probe_scores,
+        strip_goodfire_probe_from_bytes, strip_goodfire_probe_from_sse_frame, ProbeScoresMap,
+    },
     request_body::RawBody,
     stream_failure::{cause, head_success_recorded, RelaySource},
     stream_relay::{relay_streaming_body, ChunkHook, ChunkMode, ChunkStep, Relay},
@@ -71,10 +76,11 @@ use crate::{
             header_utils,
             kv_transfer::{
                 carries_moriio_peer_markers, connector_mode_for_worker, is_moriio_worker,
-                mooncake_decode_params, mooncake_prefill_params, moriio_decode_params,
-                moriio_dp_mismatch_error, moriio_endpoint, moriio_prefill_params,
-                moriio_side_channel_error, moriio_write_target_error, validate_moriio_handoff,
-                KvConnectorMode, MoriIoEndpoint, MoriIoTransfer, DATA_PARALLEL_RANK_HEADER,
+                merge_goodfire_probe_json, mooncake_decode_params, mooncake_prefill_params,
+                moriio_decode_params, moriio_dp_mismatch_error, moriio_endpoint,
+                moriio_prefill_params, moriio_side_channel_error, moriio_write_target_error,
+                strip_goodfire_probe_from_value, validate_moriio_handoff, KvConnectorMode,
+                MoriIoEndpoint, MoriIoTransfer, DATA_PARALLEL_RANK_HEADER, GOODFIRE_PROBE_KEY,
                 NIXL_PREFILL_KV_PARAMS,
             },
             overload,
@@ -325,6 +331,8 @@ struct PDRequestContext<'a> {
     batch_size: Option<usize>,
     is_stream: bool,
     return_logprob: bool,
+    return_probe_scores: bool,
+    has_monitoring: bool,
     model_id: &'a str,
     headers: Option<HeaderMap>,
 }
@@ -342,6 +350,24 @@ trait PdRoute: GenerationRequest {
     /// Whether logprobs come back with the response (the prefill side is then
     /// merged instead of drained early).
     fn returns_logprob(&self) -> bool;
+
+    /// Extra passthrough fields (`other`), when the request type carries them.
+    fn extra_fields(&self) -> Option<&serde_json::Map<String, Value>> {
+        None
+    }
+
+    /// Whether prompt probe scores come back on the prefill side and must be
+    /// merged into the decode response (`return_probe_scores: true`).
+    fn returns_probe_scores(&self) -> bool {
+        self.extra_fields()
+            .is_some_and(request_returns_probe_scores)
+    }
+
+    /// Whether the request carries probe monitoring parameters
+    /// (`requested_monitors` or `return_probe_scores: true`).
+    fn has_monitoring(&self) -> bool {
+        self.extra_fields().is_some_and(request_has_monitoring)
+    }
 
     /// The (text, tokens) the policies route on, read only when one asks.
     fn routing_inputs(&self) -> (Option<String>, Option<Vec<u32>>) {
@@ -364,6 +390,10 @@ impl PdRoute for GenerateRequest {
         self.return_logprob.unwrap_or(false)
     }
 
+    fn extra_fields(&self) -> Option<&serde_json::Map<String, Value>> {
+        Some(&self.other)
+    }
+
     fn routing_inputs(&self) -> (Option<String>, Option<Vec<u32>>) {
         match self.routing_tokens() {
             // the generate route's validator refuses a negative `input_ids`
@@ -383,6 +413,10 @@ impl PdRoute for ChatCompletionRequest {
 
     fn returns_logprob(&self) -> bool {
         self.logprobs
+    }
+
+    fn extra_fields(&self) -> Option<&serde_json::Map<String, Value>> {
+        Some(&self.other)
     }
 }
 
@@ -426,6 +460,10 @@ impl PdRoute for CompletionRequest {
 
     fn returns_logprob(&self) -> bool {
         self.logprobs.is_some()
+    }
+
+    fn extra_fields(&self) -> Option<&serde_json::Map<String, Value>> {
+        Some(&self.other)
     }
 
     fn routing_inputs(&self) -> (Option<String>, Option<Vec<u32>>) {
@@ -750,6 +788,8 @@ impl PDRouter {
             batch_size: body.batch_size(),
             is_stream: body.is_stream(),
             return_logprob: body.returns_logprob(),
+            return_probe_scores: body.returns_probe_scores(),
+            has_monitoring: body.has_monitoring(),
             model_id,
             headers: headers.cloned(),
         };
@@ -1038,10 +1078,12 @@ impl PDRouter {
             let dp_rank = moriio_decode.and_then(|decode| self.moriio_dp_rank(decode));
             // In WRITE mode the decode engine needs nothing from the prefill
             // response, so a decode worker can opt into sending both sides at
-            // once.
-            let concurrent_write = moriio_decode.is_some_and(|decode| {
-                decode.transfer == MoriIoTransfer::Write && decode.concurrent_write
-            });
+            // once — unless probe monitoring needs the prefill response's
+            // `goodfire_probe` state handed off to decode first.
+            let concurrent_write = !context.has_monitoring
+                && moriio_decode.is_some_and(|decode| {
+                    decode.transfer == MoriIoTransfer::Write && decode.concurrent_write
+                });
             let transfer_id = match &mode {
                 KvConnectorMode::Mooncake {
                     engine_id: Some(_), ..
@@ -1549,6 +1591,7 @@ impl PDRouter {
         context: &PDRequestContext<'_>,
         decode: Arc<dyn Worker>,
         decode_guard: WorkerLoadGuard,
+        prefill_body: Option<Bytes>,
         runtime: &'static str,
         dispatch_start: Instant,
         ledger: &AttemptLedger,
@@ -1576,7 +1619,7 @@ impl PDRouter {
             context,
             decode,
             decode_guard,
-            None,
+            prefill_body,
             Some(ledger),
         )
         .await
@@ -1744,11 +1787,12 @@ impl PDRouter {
             Draining(tokio_util::task::AbortOnDropHandle<()>),
         }
         let dispatch_start = Instant::now();
+        let need_prefill_body = context.return_logprob || context.return_probe_scores;
         let prefill_fut = async {
             let resp = send_with_stale_conn_retry(prefill_request)
                 .await
                 .map_err(|e| DispatchError::Transport(PdSide::Prefill, e))?;
-            if context.is_stream && !context.return_logprob && resp.status().is_success() {
+            if context.is_stream && !need_prefill_body && resp.status().is_success() {
                 let prefill = Arc::clone(&prefill);
                 let charges = ledger.charges().clone();
                 let model_id = context.model_id.to_string();
@@ -1798,7 +1842,7 @@ impl PDRouter {
                 ));
             }
             let result = self
-                .process_prefill_response(resp, prefill.url(), context.return_logprob)
+                .process_prefill_response(resp, prefill.url(), need_prefill_body)
                 .await;
             if let Ok((consumed, _)) = &result {
                 if consumed.is_server_error() {
@@ -2099,7 +2143,8 @@ impl PDRouter {
         Metrics::record_pd_kv_connector_mode(mode.metrics_label());
 
         let dispatch_start = Instant::now();
-        let harvested = if relay {
+        let need_prefill_body = context.return_logprob || context.return_probe_scores;
+        let (harvested, prefill_body_for_merge) = if relay {
             events::RequestPDSentEvent {
                 prefill_url: prefill.redacted_url(),
                 decode_url: decode.worker().redacted_url(),
@@ -2135,15 +2180,18 @@ impl PDRouter {
                 dispatch_start.elapsed(),
             );
 
-            // Harvest the handoff params the prefill engine returned (NIXL and
-            // opportunistic passthrough; Mooncake returns nothing and is minted).
-            Self::harvest_kv_transfer_params(&prefill_bytes)
+            // Harvest the handoff params the prefill engine returned (NIXL,
+            // MoRI-IO, Store/LMCache, opportunistic passthrough, and any
+            // `goodfire_probe` payload for Mooncake to merge into its minted params).
+            let harvested = Self::harvest_kv_transfer_params(&prefill_bytes);
+            let kept = need_prefill_body.then_some(prefill_bytes);
+            (harvested, kept)
         } else {
             debug!(
                 "vLLM PD over HTTP: n>1 fan-out cannot consume a KV handoff; \
                  dispatching to decode only"
             );
-            None
+            (None, None)
         };
         drop(prefill_guard);
         if mode == KvConnectorMode::MoriIo {
@@ -2164,17 +2212,21 @@ impl PDRouter {
             }
         }
         let decode_params = match (&mode, harvested) {
-            // Modern Mooncake: synthesized params under the minted transfer_id
+            // Modern Mooncake: synthesized params under the minted transfer_id,
+            // merging any `goodfire_probe` state returned by prefill.
             (
                 KvConnectorMode::Mooncake {
                     host,
                     port,
                     engine_id: Some(engine_id),
                 },
-                _,
+                harvested,
             ) if relay && transfer_id.is_some() => {
                 let id = transfer_id.as_deref().unwrap_or_default();
-                RawValue::from_string(mooncake_decode_params(id, engine_id, host, *port)).ok()
+                let minted = mooncake_decode_params(id, engine_id, host, *port);
+                let merged =
+                    merge_goodfire_probe_json(minted, harvested.as_deref().map(RawValue::get));
+                RawValue::from_string(merged).ok()
             }
             // No engine id to mint under. A fan-out to a discovered pair is not
             // this case: it falls through, and the debug line above names it.
@@ -2253,6 +2305,7 @@ impl PDRouter {
             &context,
             decode,
             decode_guard,
+            prefill_body_for_merge,
             runtime,
             dispatch_start,
             ledger,
@@ -2346,9 +2399,10 @@ impl PDRouter {
             }
         };
 
-        let decode_response = match first {
+        let need_prefill_body = context.return_logprob || context.return_probe_scores;
+        let (decode_response, prefill_body_for_merge) = match first {
             // A decode engine that refused the request takes no push.
-            Err(refused) => refused,
+            Err(refused) => (refused, None),
             Ok(prefill_outcome) => {
                 let prefill_bytes = match prefill_outcome {
                     Ok(bytes) => bytes,
@@ -2383,7 +2437,7 @@ impl PDRouter {
                         "MoRI-IO prefill returned no usable KV handoff",
                     );
                 }
-                match decode_head {
+                let decode_response = match decode_head {
                     Some(response) => response,
                     None => match decode_side.await {
                         Ok(response) => response,
@@ -2391,7 +2445,8 @@ impl PDRouter {
                             return Self::decode_transport_failed(ledger, decode.as_ref(), &e);
                         }
                     },
-                }
+                };
+                (decode_response, need_prefill_body.then_some(prefill_bytes))
             }
         };
         self.forward_decode_head(
@@ -2399,6 +2454,7 @@ impl PDRouter {
             &context,
             decode,
             decode_guard,
+            prefill_body_for_merge,
             runtime,
             dispatch_start,
             ledger,
@@ -2495,6 +2551,13 @@ impl PDRouter {
             } else {
                 None
             };
+            let prefill_probe_scores = if context.return_probe_scores {
+                prefill_body
+                    .as_deref()
+                    .and_then(extract_prefill_probe_scores)
+            } else {
+                None
+            };
 
             let mut response_headers =
                 header_utils::preserve_response_headers(decode_response.headers());
@@ -2505,29 +2568,36 @@ impl PDRouter {
                 status,
                 prefill_logprobs,
                 context.return_logprob,
+                prefill_probe_scores,
                 RelaySource::decode_side(context.model_id, context.route, decode),
                 Some(response_headers),
                 decode_guard,
             )
         } else {
             // Non-streaming response
-            let mut response = if context.return_logprob {
+            let mut response = if context.return_logprob || context.return_probe_scores {
                 self.process_non_streaming_response(
                     decode_response,
                     decode.as_ref(),
                     status,
                     context.return_logprob,
+                    context.return_probe_scores,
                     prefill_body,
                 )
                 .await
             } else {
-                // Direct passthrough when no logprobs needed
-                let response_headers =
+                // Direct passthrough when no logprobs or prompt probe scores needed,
+                // stripping `goodfire_probe` if a decode worker ever echoes it.
+                let mut response_headers =
                     header_utils::preserve_response_headers(decode_response.headers());
 
                 match read_body_capped(decode_response.bytes_stream(), self.max_payload_size).await
                 {
                     Ok(decode_body) => {
+                        let (decode_body, stripped) = strip_goodfire_probe_from_bytes(decode_body);
+                        if stripped {
+                            response_headers.remove(CONTENT_LENGTH);
+                        }
                         let mut response = Response::new(Body::from(decode_body));
                         *response.status_mut() = status;
                         *response.headers_mut() = response_headers;
@@ -2765,6 +2835,7 @@ impl PDRouter {
         status: StatusCode,
         prefill_logprobs: Option<Value>,
         return_logprob: bool,
+        prefill_probe_scores: Option<ProbeScoresMap>,
         source: RelaySource,
         headers: Option<HeaderMap>,
         decode_guard: WorkerLoadGuard,
@@ -2783,7 +2854,7 @@ impl PDRouter {
         let mut response_headers = headers.unwrap_or_default();
         response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
 
-        let hook = Self::decode_chunk_hook(prefill_logprobs, return_logprob);
+        let hook = Self::decode_chunk_hook(prefill_logprobs, return_logprob, prefill_probe_scores);
         relay_streaming_body(
             stream,
             Relay {
@@ -2810,13 +2881,14 @@ impl PDRouter {
         response
     }
 
-    // Helper to process non-streaming decode response with logprob merging
+    // Helper to process non-streaming decode response with logprob and prompt probe-score merging
     async fn process_non_streaming_response(
         &self,
         res: reqwest::Response,
         decode: &dyn Worker,
         status: StatusCode,
         return_logprob: bool,
+        return_probe_scores: bool,
         prefill_body: Option<Bytes>,
     ) -> Response {
         let response = read_body_capped(res.bytes_stream(), self.max_payload_size).await;
@@ -2848,24 +2920,41 @@ impl PDRouter {
             }
         };
 
-        if !return_logprob {
-            return Self::non_stream_pd_json_response(status, decode_body);
+        if !return_logprob && !return_probe_scores {
+            return Self::non_stream_pd_json_response(
+                status,
+                strip_goodfire_probe_from_bytes(decode_body).0,
+            );
         }
 
         let Some(prefill_body) = prefill_body else {
+            return Self::non_stream_pd_json_response(
+                status,
+                strip_goodfire_probe_from_bytes(decode_body).0,
+            );
+        };
+
+        let Ok(mut decode_json) = serde_json::from_slice::<Value>(&decode_body) else {
+            warn!("Failed to parse decode response for prefill merging");
             return Self::non_stream_pd_json_response(status, decode_body);
         };
 
-        // Merge logprobs from prefill and decode
-        let (Ok(prefill_json), Ok(mut decode_json)) = (
-            serde_json::from_slice::<Value>(&prefill_body),
-            serde_json::from_slice::<Value>(&decode_body),
-        ) else {
-            warn!("Failed to parse responses for logprob merging");
+        let mut modified = strip_goodfire_probe_from_value(&mut decode_json);
+        if return_logprob {
+            if let Ok(prefill_json) = serde_json::from_slice::<Value>(&prefill_body) {
+                modified |= Self::merge_logprobs_in_json(&prefill_json, &mut decode_json);
+            } else {
+                warn!("Failed to parse prefill response for logprob merging");
+            }
+        }
+        if return_probe_scores {
+            if let Some(prefill_scores) = extract_prefill_probe_scores(&prefill_body) {
+                modified |= merge_probe_scores_non_streaming(&prefill_scores, &mut decode_json);
+            }
+        }
+        if !modified {
             return Self::non_stream_pd_json_response(status, decode_body);
-        };
-
-        Self::merge_logprobs_in_json(&prefill_json, &mut decode_json);
+        }
 
         // Return merged response; the two side bodies together bound the
         // merge, and the trim drops whatever the prefill side didn't add.
@@ -2876,7 +2965,10 @@ impl PDRouter {
             }
             Err(e) => {
                 error!("Failed to serialize merged response: {}", e);
-                Self::non_stream_pd_json_response(status, decode_body)
+                Self::non_stream_pd_json_response(
+                    status,
+                    strip_goodfire_probe_from_bytes(decode_body).0,
+                )
             }
         }
     }
@@ -3084,23 +3176,24 @@ impl PDRouter {
         false
     }
 
-    // Simple helper to merge logprobs in streaming responses
-    // Optimized to reduce allocations in the merge path
-    fn merge_streaming_logprobs(
+    // Simple helper to merge logprobs and/or chunk-0 prompt probe scores in
+    // streaming responses (and strip `goodfire_probe` if present).
+    fn merge_streaming_frame(
         prefill_logprobs: Option<&Value>,
+        prefill_probe_scores: &mut Option<ProbeScoresMap>,
         decode_chunk: &[u8],
         encoder: &mut SseEncoder,
     ) -> Result<Bytes, ()> {
         // Skip non-data chunks
         let chunk_str = std::str::from_utf8(decode_chunk).map_err(|_| ())?;
-        if !chunk_str.starts_with("data: ") {
+        let Some(rest) = chunk_str.strip_prefix("data:") else {
             return Err(());
-        }
+        };
 
         // Parse JSON from chunk. The `[DONE]` sentinel must be matched
         // exactly, not by substring: payloads that merely contain that text
-        // still need their logprobs merged.
-        let json_str = chunk_str.trim_start_matches("data: ").trim();
+        // still need their logprobs/scores merged.
+        let json_str = rest.trim();
         if json_str == "[DONE]" {
             return Err(());
         }
@@ -3125,6 +3218,9 @@ impl PDRouter {
             }
         }
 
+        merge_probe_scores_streaming_chunk(prefill_probe_scores, &mut decode_json);
+        strip_goodfire_probe_from_value(&mut decode_json);
+
         // Re-serialize via the shared encoder (reuses its buffer across chunks).
         encoder.encode_data(&decode_json).map_err(|_| ())
     }
@@ -3132,44 +3228,35 @@ impl PDRouter {
 
 impl PDRouter {
     /// The decode side's reading of its stream. With the prefill's
-    /// log-probabilities to merge, each decode chunk is split into its frames
-    /// (a frame cut across chunks waits for its delimiter) and every data
-    /// frame is re-encoded with them merged in; without them, or when the
-    /// request did not ask for log-probabilities, each chunk is read for the
-    /// `[DONE]` sentinel alone, anchored at a line start when the previous
-    /// chunk ended with an end of line. Either reading ends the relay at the
+    /// log-probabilities or prompt probe scores to merge, each decode chunk is
+    /// split into its frames (a frame cut across chunks waits for its
+    /// delimiter) and data frames are re-encoded with them merged in; without
+    /// them, each chunk is read for the `[DONE]` sentinel and stripped of any
+    /// echoed `goodfire_probe` payload. Either reading ends the relay at the
     /// sentinel.
     fn decode_chunk_hook(
         prefill_logprobs: Option<Value>,
         return_logprob: bool,
+        prefill_probe_scores: Option<ProbeScoresMap>,
     ) -> Box<dyn ChunkHook> {
-        match prefill_logprobs.filter(|_| return_logprob) {
-            Some(prefill_logprobs) => Box::new(LogprobMerge::new(prefill_logprobs)),
-            None => {
-                let mut at_line_start = true;
-                Box::new(move |chunk: Bytes| {
-                    let is_done = Self::chunk_contains_done_event(&chunk, at_line_start);
-                    if let Some(&last) = chunk.last() {
-                        at_line_start = last == b'\n' || last == b'\r';
-                    }
-                    ChunkStep {
-                        bytes: chunk,
-                        last: is_done,
-                    }
-                })
-            }
-        }
+        Box::new(LogprobMerge::with_probe_scores(
+            prefill_logprobs.filter(|_| return_logprob),
+            prefill_probe_scores,
+        ))
     }
 }
 
 /// The decode side's reading of its stream when the request asked for
-/// log-probabilities: each chunk split into frames, every data frame
-/// re-encoded with the prefill's log-probabilities merged in, a frame cut
-/// across chunks held until its delimiter arrives, and the relay ended at the
-/// `[DONE]` sentinel. A frame that is not one data event passes as it came,
-/// and so does a frame past the re-chunker's bound, with the rest of it.
+/// log-probabilities or prompt probe scores: each chunk split into frames,
+/// every data frame re-encoded with the prefill's log-probabilities (and/or
+/// chunk 0's prompt probe scores) merged in, a frame cut across chunks held
+/// until its delimiter arrives, and the relay ended at the `[DONE]` sentinel.
+/// When neither logprobs nor prompt probe scores remain to merge, complete SSE
+/// chunks without `goodfire_probe` pass straight through zero-copy while split
+/// frames are still reassembled before stripping `goodfire_probe`.
 struct LogprobMerge {
-    prefill_logprobs: Value,
+    prefill_logprobs: Option<Value>,
+    prefill_probe_scores: Option<ProbeScoresMap>,
     encoder: SseEncoder,
     /// The bytes after the last frame delimiter: a frame still arriving.
     partial: Vec<u8>,
@@ -3179,9 +3266,18 @@ struct LogprobMerge {
 }
 
 impl LogprobMerge {
+    #[cfg(test)]
     fn new(prefill_logprobs: Value) -> Self {
+        Self::with_probe_scores(Some(prefill_logprobs), None)
+    }
+
+    fn with_probe_scores(
+        prefill_logprobs: Option<Value>,
+        prefill_probe_scores: Option<ProbeScoresMap>,
+    ) -> Self {
         Self {
             prefill_logprobs,
+            prefill_probe_scores,
             encoder: SseEncoder::new(),
             partial: Vec::new(),
             overflowed: false,
@@ -3191,6 +3287,19 @@ impl LogprobMerge {
 
 impl ChunkHook for LogprobMerge {
     fn step(&mut self, chunk: Bytes) -> ChunkStep {
+        // Zero-copy fast path when nothing needs merging: complete SSE chunk
+        // without `goodfire_probe` passes straight through with one SIMD scan.
+        if self.prefill_logprobs.is_none()
+            && self.prefill_probe_scores.is_none()
+            && self.partial.is_empty()
+            && !self.overflowed
+            && ends_with_frame_delimiter(&chunk)
+            && memmem::find(&chunk, GOODFIRE_PROBE_KEY.as_bytes()).is_none()
+        {
+            let last = PDRouter::chunk_contains_done_event(&chunk, true);
+            return ChunkStep { bytes: chunk, last };
+        }
+
         let mut out = Vec::with_capacity(chunk.len());
         // A delimiter is up to four bytes long and may straddle the boundary.
         let mut from = self.partial.len().saturating_sub(3);
@@ -3219,13 +3328,27 @@ impl ChunkHook for LogprobMerge {
                 last = true;
                 break;
             }
-            match PDRouter::merge_streaming_logprobs(
-                Some(&self.prefill_logprobs),
+            // Fast path once chunk-0 prompt probe scores have been merged and
+            // no logprobs remain to merge: pass frames straight through unless
+            // `goodfire_probe` appears.
+            if self.prefill_logprobs.is_none()
+                && self.prefill_probe_scores.is_none()
+                && memmem::find(frame, GOODFIRE_PROBE_KEY.as_bytes()).is_none()
+            {
+                out.extend_from_slice(frame);
+                continue;
+            }
+            match PDRouter::merge_streaming_frame(
+                self.prefill_logprobs.as_ref(),
+                &mut self.prefill_probe_scores,
                 frame,
                 &mut self.encoder,
             ) {
                 Ok(merged) => out.extend_from_slice(&merged),
-                Err(()) => out.extend_from_slice(frame),
+                Err(()) => match strip_goodfire_probe_from_sse_frame(frame, &mut self.encoder) {
+                    Some(stripped) => out.extend_from_slice(&stripped),
+                    None => out.extend_from_slice(frame),
+                },
             }
         }
         if last {
@@ -3246,9 +3369,14 @@ impl ChunkHook for LogprobMerge {
         }
     }
 
-    /// A last frame cut short of its delimiter goes out as it came.
+    /// A last frame cut short of its delimiter goes out as it came (with any
+    /// `goodfire_probe` stripped if it parses as a data frame).
     fn finish(&mut self) -> Bytes {
-        Bytes::from(std::mem::take(&mut self.partial))
+        let tail = std::mem::take(&mut self.partial);
+        match strip_goodfire_probe_from_sse_frame(&tail, &mut self.encoder) {
+            Some(stripped) => stripped,
+            None => Bytes::from(tail),
+        }
     }
 }
 
@@ -4140,12 +4268,12 @@ mod tests {
         let frame = Bytes::from_static(
             b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"meta_info\":{\"input_token_logprobs\":[[-0.5,2,null]]}}\n\n",
         );
-        let mut plain = PDRouter::decode_chunk_hook(Some(prefill.clone()), false);
+        let mut plain = PDRouter::decode_chunk_hook(Some(prefill.clone()), false, None);
         let step = plain.step(frame.clone());
         assert_eq!(step.bytes, frame, "relayed as it came");
         assert!(!step.last);
         assert!(plain.step(Bytes::from_static(b"data: [DONE]\n\n")).last);
-        let mut merging = PDRouter::decode_chunk_hook(Some(prefill), true);
+        let mut merging = PDRouter::decode_chunk_hook(Some(prefill), true, None);
         let step = merging.step(frame);
         let body = std::str::from_utf8(&step.bytes).unwrap();
         let merged: Value =
@@ -4229,13 +4357,19 @@ mod tests {
     #[test]
     fn test_merge_streaming_logprobs_sentinel_exact_match() {
         let mut encoder = SseEncoder::new();
+        let mut no_scores = None;
         // The exact sentinel is skipped (caller forwards it verbatim)
-        assert!(
-            PDRouter::merge_streaming_logprobs(None, b"data: [DONE]\n\n", &mut encoder).is_err()
-        );
-        // A payload containing "[DONE]" as text is still processed
-        assert!(PDRouter::merge_streaming_logprobs(
+        assert!(PDRouter::merge_streaming_frame(
             None,
+            &mut no_scores,
+            b"data: [DONE]\n\n",
+            &mut encoder
+        )
+        .is_err());
+        // A payload containing "[DONE]" as text is still processed
+        assert!(PDRouter::merge_streaming_frame(
+            None,
+            &mut no_scores,
             b"data: {\"text\":\"[DONE]\",\"meta_info\":{}}\n\n",
             &mut encoder
         )
@@ -7826,6 +7960,8 @@ mod tests {
             batch_size: None,
             is_stream: false,
             return_logprob: false,
+            return_probe_scores: false,
+            has_monitoring: false,
             model_id: UNKNOWN_MODEL_ID,
             headers: None,
         };
@@ -7918,6 +8054,8 @@ mod tests {
                     batch_size: None,
                     is_stream,
                     return_logprob,
+                    return_probe_scores: false,
+                    has_monitoring: false,
                     model_id: UNKNOWN_MODEL_ID,
                     headers: None,
                 };
@@ -8015,6 +8153,8 @@ mod tests {
                             batch_size: None,
                             is_stream,
                             return_logprob,
+                            return_probe_scores: false,
+                            has_monitoring: false,
                             model_id: UNKNOWN_MODEL_ID,
                             headers: None,
                         },
@@ -8096,6 +8236,8 @@ mod tests {
                     batch_size: None,
                     is_stream: false,
                     return_logprob: false,
+                    return_probe_scores: false,
+                    has_monitoring: false,
                     model_id: UNKNOWN_MODEL_ID,
                     headers: None,
                 };
@@ -8235,6 +8377,7 @@ mod tests {
             StatusCode::OK,
             None,
             false,
+            None,
             RelaySource::decode_side(
                 UNKNOWN_MODEL_ID,
                 "/v1/chat/completions",
@@ -8507,6 +8650,7 @@ mod tests {
                 StatusCode::OK,
                 None,
                 false,
+                None,
                 RelaySource::decode_side(UNKNOWN_MODEL_ID, "/generate", Arc::clone(&decode_ref)),
                 None,
                 decode_guard,
@@ -10703,6 +10847,362 @@ mod tests {
         assert_eq!((prefill.load(), decode.load()), (1, 1));
         drop(setup);
         assert_eq!((prefill.load(), decode.load()), (0, 0));
+    }
+
+    fn sse_body(events: &[Value]) -> String {
+        let mut out = events
+            .iter()
+            .map(|e| format!("data: {e}\n\n"))
+            .collect::<String>();
+        out.push_str("data: [DONE]\n\n");
+        out
+    }
+
+    fn chat_chunk(delta: Value, finish_reason: Option<&str>) -> Value {
+        json!({
+            "id": "chat-1", "object": "chat.completion.chunk", "created": 1, "model": "m",
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        })
+    }
+
+    async fn spawn_chat_stub(
+        content_type: &'static str,
+        body: String,
+    ) -> (String, Arc<std::sync::Mutex<Vec<(String, Value)>>>) {
+        let seen: Arc<std::sync::Mutex<Vec<(String, Value)>>> = Arc::default();
+        let seen_clone = Arc::clone(&seen);
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(req): axum::Json<Value>| {
+                let (seen, body) = (Arc::clone(&seen_clone), body.clone());
+                async move {
+                    seen.lock()
+                        .unwrap()
+                        .push(("/v1/chat/completions".into(), req));
+                    ([(CONTENT_TYPE, content_type)], body)
+                }
+            }),
+        );
+        (spawn_stub(app).await, seen)
+    }
+
+    fn register_ready(router: &PDRouter, workers: [smg_worker::identity::basic::BasicWorker; 2]) {
+        for worker in workers {
+            worker.set_status(openai_protocol::worker::WorkerStatus::Ready);
+            router.worker_registry.register_or_replace(Arc::new(worker));
+        }
+    }
+
+    async fn route_chat_text(router: &dyn RouterTrait, req: Value) -> (HeaderMap, String) {
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let chat: ChatCompletionRequest = serde_json::from_value(req).unwrap();
+        let resp = router
+            .route_chat(None, &tenant, Arc::new(chat), UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (headers, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn vllm_pd_harvests_and_merges_goodfire_probe_without_leaking_to_clients() {
+        let probe = json!({
+            "hash": "pack-hash-1", "prefix_len": 3, "last_token_id": 99,
+            "state_b64": "AQID", "prompt_events": {"prompt_guard": 0.91}, "fired": ["prompt_guard"],
+        });
+        let prefill_body = json!({"kv_transfer_params": {"remote_engine_id": "prefill-own", "goodfire_probe": probe}}).to_string();
+        let leaky_decode = json!({
+            "id": "chat-1", "object": "chat.completion", "kv_transfer_params": {"goodfire_probe": probe},
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+        })
+        .to_string();
+
+        // 1. Mooncake, NIXL, Store (MooncakeStoreConnector), and LMCache: forward
+        //    `goodfire_probe` to decode and strip it (+ stale Content-Length) before client.
+        for (connector, engine_id, expected_eng) in [
+            ("MooncakeConnector", Some("mc-eng0"), "mc-eng0"),
+            ("NixlConnector", None, "prefill-own"),
+            ("MooncakeStoreConnector", None, "prefill-own"),
+            ("LMCacheConnectorV1", None, "prefill-own"),
+        ] {
+            let (p_url, _) = spawn_chat_stub("application/json", prefill_body.clone()).await;
+            let (d_url, d_seen) = spawn_chat_stub("application/json", leaky_decode.clone()).await;
+            let mut p = BasicWorkerBuilder::new(p_url)
+                .worker_type(WorkerType::Prefill)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector(connector);
+            if let Some(id) = engine_id {
+                p = p.kv_engine_id(id).bootstrap_port(Some(9123));
+            }
+            let d = BasicWorkerBuilder::new(d_url)
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector(connector)
+                .build();
+            let router = create_test_pd_router();
+            register_ready(&router, [p.build(), d]);
+
+            let (headers, text) = route_chat_text(
+                &router,
+                json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .await;
+            assert!(!text.contains("goodfire_probe"), "{connector}: {text}");
+            assert_eq!(headers.get(CONTENT_LENGTH), None, "{connector}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&text)
+                    .unwrap()
+                    .get("kv_transfer_params"),
+                None
+            );
+            let sent_kv = &taken(&d_seen)[0].1["kv_transfer_params"];
+            assert_eq!(sent_kv["goodfire_probe"], probe, "{connector}");
+            assert_eq!(sent_kv["remote_engine_id"], expected_eng, "{connector}");
+        }
+
+        // 2. MoRI-IO: sequential READ (streaming no-leak) + concurrent WRITE with monitoring
+        //    (forces sequential fallback so `goodfire_probe` is handed off to decode).
+        for (mode, concurrent_write, req) in [
+            (
+                "read",
+                false,
+                json!({"model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "write",
+                true,
+                json!({"model": "m", "stream": true, "requested_monitors": ["harm"], "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+        ] {
+            let probe_p = probe.clone();
+            let p_app = axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let probe = probe_p.clone();
+                    async move {
+                        let tid = body["kv_transfer_params"]["transfer_id"].as_str().unwrap().to_owned();
+                        axum::Json(json!({"kv_transfer_params": {
+                            "do_remote_prefill": true, "transfer_id": tid, "remote_engine_id": "mori-p0",
+                            "remote_block_ids": [[1, 2]], "remote_host": "10.0.0.1",
+                            "remote_handshake_port": 7001, "remote_notify_port": 7002, "goodfire_probe": probe,
+                        }}))
+                    }
+                }),
+            );
+            let mut leaky_chunk = chat_chunk(json!({"content": "hi"}), Some("stop"));
+            leaky_chunk["kv_transfer_params"] = json!({"goodfire_probe": probe});
+            let (d_url, d_seen) =
+                spawn_chat_stub("text/event-stream", sse_body(&[leaky_chunk])).await;
+            let p = BasicWorkerBuilder::new(spawn_stub(p_app).await)
+                .worker_type(WorkerType::Prefill)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector("MoRIIOConnector")
+                .label("moriio_mode", mode)
+                .label("moriio_host", "10.0.0.1")
+                .label("moriio_handshake_port", "7001")
+                .label("moriio_notify_port", "7002")
+                .build();
+            let mut d = BasicWorkerBuilder::new(d_url)
+                .worker_type(WorkerType::Decode)
+                .runtime_type(RuntimeType::Vllm)
+                .kv_connector("MoRIIOConnector")
+                .label("moriio_mode", mode)
+                .label("moriio_host", "10.0.0.2")
+                .label("moriio_handshake_port", "7101")
+                .label("moriio_notify_port", "7102");
+            if concurrent_write {
+                d = d.label("moriio_write_dispatch", "concurrent");
+            }
+            let router = create_test_pd_router();
+            register_ready(&router, [p, d.build()]);
+
+            let (_, text) = route_chat_text(&router, req).await;
+            assert!(
+                !text.contains("goodfire_probe") && !text.contains("kv_transfer_params"),
+                "{mode}: {text}"
+            );
+            assert_eq!(
+                taken(&d_seen)[0]
+                    .1
+                    .pointer("/kv_transfer_params/goodfire_probe"),
+                Some(&probe),
+                "{mode}"
+            );
+        }
+
+        // 3. Passthrough streaming hook strips `goodfire_probe` even when split mid-key across chunks.
+        let mut hook = PDRouter::decode_chunk_hook(None, false, None);
+        assert!(hook
+            .step(Bytes::from_static(
+                b"data: {\"id\":\"1\",\"kv_transfer_params\":{\"goodfire_"
+            ))
+            .bytes
+            .is_empty());
+        let step = hook.step(Bytes::from_static(
+            b"probe\":{\"h\":\"x\"}},\"choices\":[]}\n\n",
+        ));
+        let out = std::str::from_utf8(&step.bytes).unwrap();
+        assert!(
+            !out.contains("goodfire_probe") && !out.contains("kv_transfer_params"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pd_return_probe_scores_merges_prompt_and_output_scores_streaming_and_non_streaming() {
+        let prefill_json = json!({
+            "kv_transfer_params": {"remote_engine_id": "eng0"},
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "", "monitoring": {
+                "prompt_token_count": 3, "scores": {"harm": {"first_position": 0, "values": [0.1, 0.2, 0.3, 0.99]}}
+            }}}]
+        })
+        .to_string();
+        let decode_json = json!({
+            "id": "chat-1", "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello", "monitoring": {
+                "prompt_token_count": 3, "scores": {"harm": {"first_position": 3, "values": [0.4, 0.5]}}
+            }}}]
+        })
+        .to_string();
+        let prefill_sse = sse_body(&[chat_chunk(
+            json!({"role": "assistant", "monitoring": {"prompt_token_count": 3, "scores": {"harm": {"first_position": 0, "values": [0.1, 0.2, 0.3]}}}}),
+            None,
+        )]);
+        let decode_sse = sse_body(&[
+            chat_chunk(
+                json!({"role": "assistant", "content": "he", "monitoring": {"prompt_token_count": 3, "scores": {"harm": {"first_position": 3, "values": [0.4]}}}}),
+                None,
+            ),
+            chat_chunk(
+                json!({"content": "llo", "monitoring": {"scores": {"harm": {"first_position": 4, "values": [0.5]}}}}),
+                Some("stop"),
+            ),
+        ]);
+
+        // Both vLLM PD and SGLang PD, non-streaming and streaming.
+        for (is_vllm, stream) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (p_url, _) = if !is_vllm && stream {
+                spawn_chat_stub("text/event-stream", prefill_sse.clone()).await
+            } else {
+                spawn_chat_stub("application/json", prefill_json.clone()).await
+            };
+            let (d_url, _) = if stream {
+                spawn_chat_stub("text/event-stream", decode_sse.clone()).await
+            } else {
+                spawn_chat_stub("application/json", decode_json.clone()).await
+            };
+            let router = create_test_pd_router();
+            if is_vllm {
+                for w in sequential_pair(p_url, d_url) {
+                    router.worker_registry.register_or_replace(w);
+                }
+            } else {
+                register_pd_pair(&router, p_url, d_url);
+            }
+            let (_, body) = route_chat_text(
+                &router,
+                json!({"model": "m", "stream": stream, "return_probe_scores": true, "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .await;
+            if stream {
+                let chunks: Vec<Value> = body
+                    .split("\n\n")
+                    .filter_map(|f| f.strip_prefix("data: "))
+                    .filter(|f| *f != "[DONE]")
+                    .map(|f| serde_json::from_str(f).unwrap())
+                    .collect();
+                assert_eq!(chunks.len(), 2, "{body}");
+                assert_eq!(
+                    chunks[0].pointer("/choices/0/delta/monitoring/scores/harm"),
+                    Some(&json!({"first_position": 0, "values": [0.1, 0.2, 0.3, 0.4]}))
+                );
+                assert_eq!(
+                    chunks[1].pointer("/choices/0/delta/monitoring/scores/harm"),
+                    Some(&json!({"first_position": 4, "values": [0.5]}))
+                );
+            } else {
+                let merged: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(
+                    merged.pointer("/choices/0/message/monitoring/scores/harm"),
+                    Some(&json!({"first_position": 0, "values": [0.1, 0.2, 0.3, 0.4, 0.5]}))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn monitor_router_wraps_pd_router_and_forwards_requested_monitors() {
+        use crate::routers::monitor::{MonitorRouter, MonitorRules};
+
+        let probe = json!({"hash": "pack-hash-pd", "prefix_len": 2, "last_token_id": 7, "state_b64": "AAAA", "prompt_events": {}, "fired": []});
+        let (p_url, p_seen) = spawn_chat_stub(
+            "application/json",
+            json!({"kv_transfer_params": {"goodfire_probe": probe}}).to_string(),
+        )
+        .await;
+        let decode_sse = sse_body(&[
+            chat_chunk(
+                json!({"role": "assistant", "content": "safe ", "monitoring": {"events": {"harm": 0.1}}}),
+                None,
+            ),
+            chat_chunk(
+                json!({"content": "blocked", "monitoring": {"events": {"harm": 0.95}}}),
+                None,
+            ),
+            chat_chunk(json!({"monitoring": {"events": {}}}), Some("stop")),
+        ]);
+        let (d_url, d_seen) = spawn_chat_stub("text/event-stream", decode_sse).await;
+
+        let pd_router = create_test_pd_router();
+        register_ready(
+            &pd_router,
+            [
+                BasicWorkerBuilder::new(p_url)
+                    .worker_type(WorkerType::Prefill)
+                    .runtime_type(RuntimeType::Vllm)
+                    .kv_connector("MooncakeConnector")
+                    .kv_engine_id("mc-mon-0")
+                    .bootstrap_port(Some(9123))
+                    .build(),
+                BasicWorkerBuilder::new(d_url)
+                    .worker_type(WorkerType::Decode)
+                    .runtime_type(RuntimeType::Vllm)
+                    .build(),
+            ],
+        );
+
+        let rules = MonitorRules::parse("[[rules]]\nmonitor='harm'\naction='stop'\nblocking=true\nthreshold=0.9\n[session]\nlookahead_segments=1").unwrap();
+        let monitored = MonitorRouter::from_rules(Arc::new(pd_router), &rules).unwrap();
+        assert!(monitored.is_pd_mode());
+
+        let (_, text) = route_chat_text(
+            &monitored,
+            json!({"model": "m", "stream": false, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert!(
+            !text.contains("monitoring") && !text.contains("goodfire_probe"),
+            "{text}"
+        );
+        let completion: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            completion["choices"][0]["message"]["content"],
+            json!("safe ")
+        );
+        assert_eq!(
+            completion["choices"][0]["finish_reason"],
+            json!("content_filter")
+        );
+        assert_eq!(taken(&p_seen)[0].1["requested_monitors"], json!(["harm"]));
+        let d_req = &taken(&d_seen)[0].1;
+        assert_eq!(d_req["requested_monitors"], json!(["harm"]));
+        assert_eq!(
+            d_req.pointer("/kv_transfer_params/goodfire_probe"),
+            Some(&probe)
+        );
     }
 
     mod policy_engine;

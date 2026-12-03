@@ -137,6 +137,7 @@ const PLAIN: &[&str] = &[
     "storage_hook_wasm_path",
     "policy_controller",
     "policy_spec_path",
+    "monitor_rules_path",
 ];
 
 /// The fields `redacted` rewrites before they leave, as the classification

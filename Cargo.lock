@@ -2824,6 +2824,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "goodfire-monitor"
+version = "0.10.0"
+source = "git+https://github.com/goodfire-ai/goodfire-monitor.git?rev=39ee0af77cfcfe03c55c1c27c19ac5dfdf1a3b9e#39ee0af77cfcfe03c55c1c27c19ac5dfdf1a3b9e"
+dependencies = [
+ "futures-util",
+ "http",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "group"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7798,6 +7812,8 @@ dependencies = [
  "engine-zmq-client",
  "futures",
  "futures-util",
+ "goodfire-monitor",
+ "hf-hub",
  "http",
  "http-body",
  "http-body-util",

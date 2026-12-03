@@ -1,0 +1,28 @@
+FROM ubuntu:24.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PATH="/root/.cargo/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates clang cmake curl git libclang-dev libprotobuf-dev libssl-dev pkg-config protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+
+WORKDIR /src
+COPY rust-toolchain.toml ./
+RUN rustup toolchain install
+
+COPY . .
+RUN cargo build --release --bin smg
+
+FROM ubuntu:24.04 AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --no-log-init --create-home --uid 65532 smg
+
+COPY --from=builder /src/target/release/smg /usr/local/bin/smg
+
+USER smg
+ENTRYPOINT ["smg"]

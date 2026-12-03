@@ -25,8 +25,9 @@ use crate::{
         common::{
             attempt_ledger::AttemptLedger,
             kv_transfer::{
-                connector_mode_for_worker, is_moriio_worker, mooncake_decode_params,
-                mooncake_prefill_params, KvConnectorMode, NIXL_PREFILL_KV_PARAMS,
+                connector_mode_for_worker, is_moriio_worker, merge_goodfire_probe_json,
+                mooncake_decode_params, mooncake_prefill_params, KvConnectorMode,
+                NIXL_PREFILL_KV_PARAMS,
             },
             pd_failure::{PdSide, SidePhase},
             prefill_admission::PrefillLoadGuard,
@@ -952,7 +953,7 @@ fn relay_to_decode(
                 port,
                 engine_id: Some(engine_id),
             },
-            _,
+            harvested,
         ) if plan.mooncake_transfer_id.is_some() => {
             let transfer_id = plan.mooncake_transfer_id.as_deref().unwrap_or_default();
             debug!(
@@ -960,11 +961,9 @@ fn relay_to_decode(
                 transfer_id = %transfer_id,
                 "vLLM PD (Mooncake): injecting minted kv_transfer_params into decode request"
             );
-            decode_request.set_kv_transfer_params_json(mooncake_decode_params(
-                transfer_id,
-                engine_id,
-                host,
-                *port,
+            decode_request.set_kv_transfer_params_json(merge_goodfire_probe_json(
+                mooncake_decode_params(transfer_id, engine_id, host, *port),
+                harvested.as_deref(),
             ));
             handed_off = true;
         }
@@ -1794,5 +1793,36 @@ mod tests {
             sent_pair(&plan, recorded_request(2), &workers, None),
             (N2_PREFILL.to_string(), N2_DECODE.to_string())
         );
+    }
+
+    #[test]
+    fn relay_to_decode_forwards_goodfire_probe_for_mooncake_nixl_and_store() {
+        let probe = serde_json::json!({"hash": "h1", "prefix_len": 4, "state_b64": "AAAA"});
+        let harvested = serde_json::json!({
+            "remote_engine_id": "prefill-own",
+            "goodfire_probe": probe,
+        })
+        .to_string();
+
+        for (connector, engine_id, expected_engine_id) in [
+            (MOONCAKE_CONNECTOR, Some("engine-a"), "engine-a"),
+            (NIXL_CONNECTOR, None, "prefill-own"),
+            ("MooncakeStoreConnector", None, "prefill-own"),
+        ] {
+            let workers = connector_pair(connector, engine_id);
+            let plan = SequentialPlan::decide(&recorded_request(1), &workers).expect("pair");
+            let (_, mut decode) = plan.requests(recorded_request(1), &workers);
+            assert!(
+                relay_to_decode(&plan, &workers, &mut decode, Some(harvested.clone()), None)
+                    .unwrap()
+            );
+            let ProtoGenerateRequest::Vllm(vllm_req) = decode else {
+                panic!("expected vLLM request");
+            };
+            let kv: serde_json::Value =
+                serde_json::from_str(vllm_req.kv_transfer_params_json.as_deref().unwrap()).unwrap();
+            assert_eq!(kv["remote_engine_id"], expected_engine_id, "{connector}");
+            assert_eq!(kv["goodfire_probe"], probe, "{connector}");
+        }
     }
 }

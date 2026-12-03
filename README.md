@@ -1,3 +1,8 @@
+> [!NOTE]
+> **This is Goodfire's fork of [Shepherd Model Gateway (SMG)](https://github.com/smg-project/smg)**, based on upstream commit [`7d2bfcb1c4`](https://github.com/smg-project/smg/commit/7d2bfcb1c44b8d3487ba1f7e5a4c9e924fab6372).
+> Goodfire added monitoring rules and LLM judges on `/v1/chat/completions`, using [goodfire-monitor](https://github.com/goodfire-ai/goodfire-monitor). The rules act on probe scores from an engine that speaks the Model Monitoring Protocol (MMP), such as [sglang-goodfire](https://github.com/goodfire-ai/sglang-goodfire) or [vllm-goodfire](https://github.com/goodfire-ai/vllm-goodfire).
+> Goodfire changed some upstream files to add this. Setup is in [Monitoring](model_gateway/src/routers/monitor/GOODFIRE_MONITORING.md).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/smg-project/smg/main/assets/images/logomark-white.svg">

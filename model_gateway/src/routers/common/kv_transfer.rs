@@ -25,6 +25,10 @@ use crate::observability::metrics::metrics_labels;
 pub(crate) const NIXL_PREFILL_KV_PARAMS: &str =
     r#"{"do_remote_decode":true,"do_remote_prefill":false}"#;
 
+/// Key inside `kv_transfer_params` carrying probe monitoring state across vLLM
+/// PD disaggregation (prefill -> router -> decode). Never exposed to clients.
+pub(crate) const GOODFIRE_PROBE_KEY: &str = "goodfire_probe";
+
 /// PD KV-transfer behavior derived from prefill worker metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum KvConnectorMode {
@@ -596,6 +600,54 @@ pub(crate) fn mooncake_decode_params(
         "remote_bootstrap_addr": format!("http://{}:{port}", url_host(host)),
     })
     .to_string()
+}
+
+/// Merge `goodfire_probe` from a prefill response's `kv_transfer_params` JSON
+/// object into router-minted decode `kv_transfer_params` JSON (e.g. Mooncake).
+/// Returns `minted` untouched when no `goodfire_probe` entry is present.
+pub(crate) fn merge_goodfire_probe_json(minted: String, harvested: Option<&str>) -> String {
+    let Some(raw) = harvested else {
+        return minted;
+    };
+    if !raw.contains(GOODFIRE_PROBE_KEY) {
+        return minted;
+    }
+    let Ok(Value::Object(mut harvested_obj)) = serde_json::from_str::<Value>(raw) else {
+        return minted;
+    };
+    let Some(probe) = harvested_obj
+        .remove(GOODFIRE_PROBE_KEY)
+        .filter(|v| !v.is_null())
+    else {
+        return minted;
+    };
+    let Ok(Value::Object(mut minted_obj)) = serde_json::from_str::<Value>(&minted) else {
+        return minted;
+    };
+    minted_obj.insert(GOODFIRE_PROBE_KEY.to_owned(), probe);
+    serde_json::to_string(&minted_obj).unwrap_or(minted)
+}
+
+/// Remove `goodfire_probe` from a response JSON object's `kv_transfer_params`
+/// before returning it to a client, dropping `kv_transfer_params` entirely if
+/// it becomes an empty object. Returns `true` if `value` was modified.
+pub(crate) fn strip_goodfire_probe_from_value(value: &mut Value) -> bool {
+    let Some(root) = value.as_object_mut() else {
+        return false;
+    };
+    let remove_outer = match root.get_mut("kv_transfer_params") {
+        Some(Value::Object(params)) => {
+            if params.remove(GOODFIRE_PROBE_KEY).is_none() {
+                return false;
+            }
+            params.is_empty()
+        }
+        _ => return false,
+    };
+    if remove_outer {
+        root.remove("kv_transfer_params");
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1249,5 +1301,64 @@ mod tests {
             connector_mode_for_worker(&worker),
             KvConnectorMode::Mooncake { engine_id: Some(ref id), .. } if id == "eng-new"
         ));
+    }
+
+    #[test]
+    fn merge_goodfire_probe_json_merges_only_goodfire_probe() {
+        let minted = mooncake_decode_params("xfer-1", "eng0", "10.0.0.1", 8998);
+        let probe = serde_json::json!({
+            "hash": "abc123",
+            "prefix_len": 4,
+            "last_token_id": 42,
+            "state_b64": "AAAA",
+            "prompt_events": {"prompt_guard": 0.91},
+            "fired": ["prompt_guard"],
+        });
+        let harvested = serde_json::json!({
+            "remote_engine_id": "ignored-by-mooncake",
+            "goodfire_probe": probe,
+        })
+        .to_string();
+
+        let merged: Value =
+            serde_json::from_str(&merge_goodfire_probe_json(minted.clone(), Some(&harvested)))
+                .unwrap();
+        assert_eq!(merged["remote_engine_id"], "eng0");
+        assert_eq!(merged["transfer_id"], "xfer-1");
+        assert_eq!(merged["goodfire_probe"], probe);
+
+        // No goodfire_probe (or null) -> minted untouched.
+        assert_eq!(
+            merge_goodfire_probe_json(minted.clone(), Some(r#"{"remote_engine_id":"x"}"#)),
+            minted
+        );
+        assert_eq!(
+            merge_goodfire_probe_json(minted.clone(), Some(r#"{"goodfire_probe":null}"#)),
+            minted
+        );
+        assert_eq!(merge_goodfire_probe_json(minted.clone(), None), minted);
+    }
+
+    #[test]
+    fn strip_goodfire_probe_from_value_drops_only_goodfire_probe() {
+        let mut only_probe = serde_json::json!({
+            "id": "chat-1",
+            "kv_transfer_params": {"goodfire_probe": {"hash": "h"}},
+        });
+        assert!(strip_goodfire_probe_from_value(&mut only_probe));
+        assert_eq!(only_probe.get("kv_transfer_params"), None);
+
+        let mut mixed = serde_json::json!({
+            "id": "chat-2",
+            "kv_transfer_params": {"remote_engine_id": "eng0", "goodfire_probe": {"hash": "h"}},
+        });
+        assert!(strip_goodfire_probe_from_value(&mut mixed));
+        assert_eq!(
+            mixed["kv_transfer_params"],
+            serde_json::json!({"remote_engine_id": "eng0"})
+        );
+
+        let mut clean = serde_json::json!({"id": "chat-3"});
+        assert!(!strip_goodfire_probe_from_value(&mut clean));
     }
 }

@@ -694,6 +694,14 @@ impl RouterConfigBuilder {
         self
     }
 
+    // ==================== Monitoring ====================
+
+    /// Monitor rules file, loaded at server startup
+    pub fn maybe_monitor_rules_path(mut self, path: Option<impl Into<String>>) -> Self {
+        self.config.monitor_rules_path = path.map(Into::into);
+        self
+    }
+
     pub fn model_path<S: Into<String>>(mut self, path: S) -> Self {
         self.config.model_path = Some(path.into());
         self
