@@ -2,7 +2,16 @@
 
 smg can monitor `/v1/chat/completions` with rules over the probe scores of an engine,
 and can attach an LLM judge to any rule as a second check on a flagged response.
-Monitoring is off until you give `--monitor-rules`.
+Monitoring is off until you give `--monitor-rules`. `--monitor-rules` refuses
+`--enable-rl`, whose `/v1/rl/engine/*` passthrough reaches engine routes around the
+monitor.
+
+A monitored chat request may carry only the OpenAI chat fields and the extensions in
+goodfire-monitor's `chat::CHAT_FIELDS`, with only thinking controls in
+`chat_template_kwargs`. A request with caller token ids (`input_ids`,
+`kv_transfer_params`, `nvext`) or engine fields (`lora_path`, `chat_template`,
+`return_hidden_states` and others) gets 400 `invalid_monitor_request` and never reaches
+the engine.
 
 ## Building
 

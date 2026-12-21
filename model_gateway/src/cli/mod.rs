@@ -2238,6 +2238,23 @@ mod tests {
     }
 
     #[test]
+    fn monitor_rules_refuse_the_rl_control_plane() {
+        let refusal = |flags: &[&str]| {
+            cli_args_from(flags)
+                .configure(vec![], vec![])
+                .err()
+                .map(|e| e.to_string())
+        };
+        // without rules nothing is monitored, as on release.
+        assert_eq!(refusal(&[]), None);
+        assert_eq!(refusal(&["--enable-rl"]), None);
+        let rules = ["--monitor-rules", "/etc/smg/rules.toml"];
+        assert_eq!(refusal(&rules), None);
+        let rl = refusal(&[rules[0], rules[1], "--enable-rl"]).expect("rl beside rules");
+        assert!(rl.contains("--enable-rl"), "{rl}");
+    }
+
+    #[test]
     fn the_switch_flows_into_router_config() {
         use clap::error::ErrorKind;
 
