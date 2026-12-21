@@ -113,7 +113,7 @@ smg-grpc-client.workspace = true
 engine-zmq-client.workspace = true
 engine-zmq-adapter.workspace = true
 # The model monitoring protocol client and its rules-file parser (`--monitor-rules`).
-goodfire-monitor = { git = "https://github.com/goodfire-ai/goodfire-monitor.git", rev = "39ee0af77cfcfe03c55c1c27c19ac5dfdf1a3b9e" }
+goodfire-monitor = { git = "https://github.com/goodfire-ai/goodfire-monitor.git", rev = "5583d72d8c3be7d1226b0ea9acd601128c9b2dc6" }
 
 # External dependencies (not in workspace)
 bincode = "1.3"

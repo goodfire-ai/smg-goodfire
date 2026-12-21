@@ -2826,7 +2826,7 @@ dependencies = [
 [[package]]
 name = "goodfire-monitor"
 version = "0.10.0"
-source = "git+https://github.com/goodfire-ai/goodfire-monitor.git?rev=39ee0af77cfcfe03c55c1c27c19ac5dfdf1a3b9e#39ee0af77cfcfe03c55c1c27c19ac5dfdf1a3b9e"
+source = "git+https://github.com/goodfire-ai/goodfire-monitor.git?rev=5583d72d8c3be7d1226b0ea9acd601128c9b2dc6#5583d72d8c3be7d1226b0ea9acd601128c9b2dc6"
 dependencies = [
  "futures-util",
  "http",

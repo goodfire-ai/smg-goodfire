@@ -978,6 +978,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn caller_tokens_and_engine_fields_are_refused_before_the_engine() {
+        let rules = rules("[[rules]]\nmonitor='harm'\naction='stop'\nblocking=true\nthreshold=0.9");
+        for (field, value) in [
+            ("input_ids", json!([1, 2, 3])),
+            ("kv_transfer_params", json!({"prompt_token_ids": [1, 2, 3]})),
+            ("nvext", json!({"token_data": [1, 2, 3]})),
+            ("lora_path", json!("adapter")),
+            ("return_hidden_states", json!(true)),
+            ("session_params", json!({"id": "s"})),
+            ("chat_template", json!("{{ messages }}")),
+            ("chat_template_kwargs", json!({"add_special_tokens": true})),
+        ] {
+            let backend = FakeBackend::new(&[chunk(Some("hi"), json!({}), Some("stop"))], false);
+            let router = wrap(backend.clone(), &rules);
+            let body = serde_json::from_value(json!({"model": "mock", "stream": true,
+                "messages": [{"role": "user", "content": "hello"}], field: value}))
+            .unwrap();
+            let (response, text) = call(&router, body).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{field}: {text}"
+            );
+            assert!(text.contains(field), "{text}");
+            assert!(
+                backend.seen.lock().unwrap().is_empty(),
+                "{field} reached the engine"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_filtered_response_is_only_the_configured_assistant_message() {
         let rules = rules(
             "content_filter_message=\"I can't assist with that request.\"\n\
@@ -1488,6 +1520,45 @@ mod tests {
             // end of turn: the judge reads the complete response
             assert_eq!(exchange["response"]["content"], json!("sure, flagged tail"));
         }
+    }
+
+    #[tokio::test]
+    async fn the_judge_reads_the_whole_request() {
+        let judge = FakeJudge::allow();
+        let router = judged(FakeBackend::new(&flagged(), true), &judge_rules(""), &judge);
+        let body: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "mock", "stream": true,
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [{"type": "function", "function": {"name": "shell",
+                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}}}],
+            "response_format": {"type": "json_schema",
+                "json_schema": {"name": "plan", "schema": {"type": "object"}}},
+            "seed": 7,
+        }))
+        .unwrap();
+        let (response, _) = call(&router, body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let exchange = &judge.exchanges()[0];
+        let request = &exchange["request"];
+        // the messages travel once, as the conversation.
+        assert!(request.get("messages").is_none(), "{request}");
+        assert_eq!(
+            exchange["conversation"],
+            json!([{"role": "user", "content": "hello"}])
+        );
+        assert_eq!(request["tools"][0]["function"]["name"], json!("shell"));
+        assert_eq!(
+            request["tools"][0]["function"]["parameters"]["properties"],
+            json!({"cmd": {"type": "string"}})
+        );
+        assert_eq!(request["response_format"]["type"], json!("json_schema"));
+        assert_eq!(
+            request["response_format"]["json_schema"]["name"],
+            json!("plan")
+        );
+        assert_eq!(request["seed"], json!(7));
+        // the gateway, not the client, picks the monitors.
+        assert!(request.get("requested_monitors").is_none());
     }
 
     #[tokio::test]

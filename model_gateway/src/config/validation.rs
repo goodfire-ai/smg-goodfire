@@ -1662,6 +1662,14 @@ impl ConfigValidator {
                 ),
             });
         }
+        // the RL control plane proxies any engine route, around the monitor.
+        if config.monitor_rules_path.is_some() && config.rl.enabled {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "monitor_rules_path cannot be combined with the RL control plane \
+                         (--enable-rl), which proxies unmonitored engine routes"
+                    .to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -5604,6 +5612,9 @@ mod tests {
         assert!(ConfigValidator::validate(&http).is_ok());
         let grpc = config("grpc://worker:50051", ConnectionMode::Grpc);
         assert!(refused(&grpc, "monitor_rules_path"));
+        let mut rl = config("http://worker:8000", ConnectionMode::Http);
+        rl.rl.enabled = true;
+        assert!(refused(&rl, "--enable-rl"));
     }
 
     #[test]
